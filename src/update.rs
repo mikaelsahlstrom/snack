@@ -19,6 +19,11 @@ const SEND_PENDING_GRACE: std::time::Duration = std::time::Duration::from_millis
 // as failed. Kept generous so a merely-slow connection doesn't false-flag; a late
 // echo still upgrades it back to confirmed regardless.
 const SEND_FAIL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+// How loosely a fetched XEP-0313 history entry may match an already-shown
+// message (same sender + body) before it counts as a repeat rather than a
+// distinct message. The archival timestamp and a live echo's clock rarely
+// agree to the millisecond, so an exact-stamp comparison would double-show.
+const HISTORY_DUPLICATE_WINDOW_MS: i64 = 2000;
 
 fn send_notification(summary: &str, body: &str)
 {
@@ -256,6 +261,172 @@ impl Snack
         }
     }
 
+    // Convert one fetched XEP-0313 page into UI messages ordered oldest first,
+    // dropping entries that repeat what is already shown: a room's replayed
+    // join history and a MAM page often describe the same recent messages, and
+    // a retry after a timeout can re-deliver its whole page. Sends are matched
+    // loosely (same sender, body, and ±2s) because the archival timestamp and
+    // the live echo's clock rarely agree to the millisecond.
+    fn merge_history(
+        existing: &[room::message::Message],
+        page: &xmpp::HistoryPage,
+        map_from: impl Fn(&str) -> String,
+    ) -> (Vec<room::message::Message>, bool)
+    {
+        let was_empty = existing.is_empty();
+
+        let mut out: Vec<room::message::Message> = Vec::new();
+        for archived in &page.messages
+        {
+            let from = map_from(&archived.from);
+            let duplicate = existing.iter().chain(out.iter()).any(|m| match m
+            {
+                room::message::Message::Chat { from: f, body: b, received, .. } =>
+                {
+                    return *f == from
+                        && *b == archived.body
+                        && (*received - archived.timestamp).num_milliseconds().abs()
+                            <= HISTORY_DUPLICATE_WINDOW_MS;
+                }
+                _ => return false,
+            });
+
+            if duplicate
+            {
+                continue;
+            }
+
+            out.push(room::message::Message::Chat
+            {
+                from,
+                body: archived.body.clone(),
+                received: archived.timestamp,
+                status: ChatStatus::Confirmed,
+            });
+        }
+
+        return (out, was_empty);
+    }
+
+    // Apply a fetched XEP-0313 page for a room: track the archive state, and
+    // prepend every genuinely new message above the current history, shifting
+    // the read and reconnect-history markers along. Returns whether the room
+    // was empty before, so the caller can scroll to the newest message.
+    fn apply_room_history(&mut self, room: &str, page: &xmpp::HistoryPage) -> bool
+    {
+        let Some(idx) = self.rooms.iter().position(|r| r.jid == room) else
+        {
+            return false;
+        };
+
+        let room = &mut self.rooms[idx];
+        room.history.loading = false;
+
+        if let Some(err) = &page.error
+        {
+            log::warn!("Room history page failed: {}", err);
+            room.history.failed = true;
+        }
+
+        if page.unsupported
+        {
+            room.history.supported = Some(false);
+            return false;
+        }
+
+        room.history.supported = Some(true);
+        if let Some(id) = &page.oldest_id
+        {
+            room.history.oldest_id = Some(id.clone());
+        }
+
+        let (fresh, was_empty) = Self::merge_history(&room.messages, page, |from| from.to_string());
+
+        // Archive messages precede everything shown; shift the markers by the
+        // number of prepended entries so they keep pointing at the same spot.
+        let count = fresh.len();
+        let mut combined = fresh;
+        combined.extend(std::mem::take(&mut room.messages));
+        room.messages = combined;
+
+        if let Some(marker) = room.read_marker
+        {
+            room.read_marker = Some(marker + count);
+        }
+        for marker in room.history_markers.iter_mut()
+        {
+            *marker += count;
+        }
+
+        // A page that ends the archive — or comes back empty because nothing
+        // older is left — closes the history.
+        room.history.complete = page.complete || page.messages.is_empty();
+
+        return was_empty && count > 0;
+    }
+
+    // Apply a fetched XEP-0313 page for a one-to-one chat, served from the
+    // user's own archive: same tracking and prepending as rooms, with senders
+    // mapped to display names (the peer's title, or our own nick for outgoing
+    // messages archived under the account's JID).
+    fn apply_chat_history(&mut self, chat_jid: &str, page: &xmpp::HistoryPage) -> bool
+    {
+        let Some(idx) = self.chats.iter().position(|c| c.jid == chat_jid) else
+        {
+            return false;
+        };
+
+        let own_full = self.connected_jid.clone().unwrap_or_default();
+        let own_bare = own_full.split('/').next().unwrap_or("").to_string();
+        let own_nick = own_full.split('@').next().unwrap_or("me").to_string();
+        let title = self.chats[idx].title.clone();
+        let map_from = |from: &str|
+        {
+            if from == own_bare
+            {
+                return own_nick.clone();
+            }
+            return title.clone();
+        };
+
+        let chat = &mut self.chats[idx];
+        chat.history.loading = false;
+
+        if let Some(err) = &page.error
+        {
+            log::warn!("Chat history page failed: {}", err);
+            chat.history.failed = true;
+        }
+
+        if page.unsupported
+        {
+            chat.history.supported = Some(false);
+            return false;
+        }
+
+        chat.history.supported = Some(true);
+        if let Some(id) = &page.oldest_id
+        {
+            chat.history.oldest_id = Some(id.clone());
+        }
+
+        let (fresh, was_empty) = Self::merge_history(&chat.messages, page, map_from);
+
+        let count = fresh.len();
+        let mut combined = fresh;
+        combined.extend(std::mem::take(&mut chat.messages));
+        chat.messages = combined;
+
+        if let Some(marker) = chat.read_marker
+        {
+            chat.read_marker = Some(marker + count);
+        }
+
+        chat.history.complete = page.complete || page.messages.is_empty();
+
+        return was_empty && count > 0;
+    }
+
     pub(crate) fn update(&mut self, message: Message) -> Task<Message>
     {
         match message
@@ -461,6 +632,18 @@ impl Snack
                         // history or the current selection.
                         self.reconnecting = false;
 
+                        // Commands issued during the backoff were dropped by the
+                        // worker, so any history load asked for right before the
+                        // drop never ran; unstick the loading controls.
+                        for room in &mut self.rooms
+                        {
+                            room.history.loading = false;
+                        }
+                        for chat in &mut self.chats
+                        {
+                            chat.history.loading = false;
+                        }
+
                         if let Some(ref tx) = self.xmpp_cmd_tx
                         {
                             for room in &self.rooms
@@ -567,6 +750,7 @@ impl Snack
                                 unread: false,
                                 read_marker: None,
                                 history_markers: Vec::new(),
+                                history: Default::default(),
                             });
 
                             self.active = Some(Selection::Room(self.rooms.len() - 1));
@@ -788,6 +972,7 @@ impl Snack
                                     messages: Vec::new(),
                                     unread: false,
                                     read_marker: None,
+                                    history: Default::default(),
                                 });
                                 self.chats.len() - 1
                             }
@@ -825,6 +1010,22 @@ impl Snack
                         }
 
                         return snap_to_bottom();
+                    }
+                    xmpp::XmppEvent::RoomHistoryPage { room, page } =>
+                    {
+                        if self.apply_room_history(&room, &page)
+                        {
+                            // The conversation was empty before this page (e.g. a
+                            // fresh chat filled with history): scroll to its end.
+                            return snap_to_bottom();
+                        }
+                    }
+                    xmpp::XmppEvent::ChatHistoryPage { chat, page } =>
+                    {
+                        if self.apply_chat_history(&chat, &page)
+                        {
+                            return snap_to_bottom();
+                        }
                     }
                 }
             }
@@ -902,6 +1103,7 @@ impl Snack
                             messages: Vec::new(),
                             unread: false,
                             read_marker: None,
+                            history: Default::default(),
                         });
                         self.chats.len() - 1
                     }
@@ -1193,6 +1395,88 @@ impl Snack
                     Some(Selection::Room(_)) => return self.update(Message::LeaveRoom),
                     Some(Selection::Chat(_)) => return self.update(Message::CloseChat),
                     _ => {}
+                }
+            }
+            Message::LoadHistory =>
+            {
+                // Archive paging rides the same command channel as everything
+                // else; during a reconnect it would be dropped anyway.
+                if self.state != AppState::Connected || self.reconnecting
+                {
+                    return Task::none();
+                }
+
+                match self.active
+                {
+                    Some(Selection::Room(index)) =>
+                    {
+                        let Some(room) = self.rooms.get_mut(index) else
+                        {
+                            return Task::none();
+                        };
+
+                        if room.history.loading
+                            || room.history.complete
+                            || room.history.supported == Some(false)
+                        {
+                            return Task::none();
+                        }
+
+                        let command = xmpp::XmppCommand::FetchRoomHistory
+                        {
+                            room: room.jid.clone(),
+                            before_id: room.history.oldest_id.clone(),
+                        };
+                        room.history.loading = true;
+                        room.history.failed = false;
+
+                        if let Some(ref tx) = self.xmpp_cmd_tx
+                        {
+                            if tx.try_send(command).is_err()
+                            {
+                                room.history.loading = false;
+                            }
+                        }
+                        else
+                        {
+                            room.history.loading = false;
+                        }
+                    }
+                    Some(Selection::Chat(index)) =>
+                    {
+                        let Some(chat) = self.chats.get_mut(index) else
+                        {
+                            return Task::none();
+                        };
+
+                        if chat.history.loading
+                            || chat.history.complete
+                            || chat.history.supported == Some(false)
+                        {
+                            return Task::none();
+                        }
+
+                        let command = xmpp::XmppCommand::FetchChatHistory
+                        {
+                            with: chat.jid.clone(),
+                            before_id: chat.history.oldest_id.clone(),
+                        };
+                        chat.history.loading = true;
+                        chat.history.failed = false;
+
+                        if let Some(ref tx) = self.xmpp_cmd_tx
+                        {
+                            if tx.try_send(command).is_err()
+                            {
+                                chat.history.loading = false;
+                            }
+                        }
+                        else
+                        {
+                            chat.history.loading = false;
+                        }
+                    }
+                    None => {}
                 }
             }
             Message::OpenUrl(url) =>

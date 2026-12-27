@@ -21,6 +21,12 @@ const SETUP_TIMEOUT: Duration = Duration::from_secs(30);
 /// XEP-0115 caps node advertised in outgoing presence, identifying snack as the
 /// software behind the capabilities it reports via XEP-0030 service discovery.
 const CAPS_NODE: &str = "https://github.com/mikaelsahlstrom/snack";
+/// How many archived messages to request per XEP-0313 history page.
+const HISTORY_PAGE_SIZE: u32 = 50;
+/// How long to wait for a MAM archive's service discovery reply, its streamed
+/// results, and the closing reply of a history page before giving up. Kept in
+/// line with the keep-alive timeout.
+const HISTORY_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug)]
 pub enum XmppCommand
@@ -29,6 +35,13 @@ pub enum XmppCommand
     LeaveRoom { room: String, nick: String },
     SendRoomMessage { room: String, body: String },
     SendDirectMessage { to: String, body: String },
+    /// Load a page of a room's XEP-0313 archive. Without `before_id` the
+    /// newest page is fetched, otherwise the page ending just before the
+    /// given archive UID.
+    FetchRoomHistory { room: String, before_id: Option<String> },
+    /// Load a page of archived one-to-one history with `with` from the user's
+    /// own XEP-0313 archive.
+    FetchChatHistory { with: String, before_id: Option<String> },
     /// User-triggered: skip the remaining reconnect backoff and retry now.
     ForceReconnect,
 }
@@ -105,6 +118,50 @@ pub enum XmppEvent
         body: String,
         timestamp: chrono::DateTime<chrono::Utc>,
     },
+    /// A page of a room's XEP-0313 archive arrived. `page.messages` is ordered
+    /// oldest first and must be prepended to the room's history.
+    RoomHistoryPage
+    {
+        room: String,
+        page: HistoryPage,
+    },
+    /// A page of archived one-to-one history arrived, ordered oldest first.
+    ChatHistoryPage
+    {
+        chat: String,
+        page: HistoryPage,
+    },
+}
+
+/// One archived chat message prepared for the UI (a XEP-0313 archive result).
+#[derive(Debug, Clone)]
+pub struct HistoryMessage
+{
+    /// The archive UID this message is stored under.
+    pub id: String,
+    /// For rooms: the sending occupant's nick. For chats: the bare JID of the
+    /// sender (the local account for outgoing messages).
+    pub from: String,
+    pub body: String,
+    pub timestamp: chrono::DateTime<chrono::Utc>,
+}
+
+/// A downloaded MAM history page, with its messages ordered oldest first.
+#[derive(Debug, Clone)]
+pub struct HistoryPage
+{
+    pub messages: Vec<HistoryMessage>,
+    /// The archive UID of the oldest message in the page — the anchor the next
+    /// older page is requested before.
+    pub oldest_id: Option<String>,
+    /// `true` when this page reached the beginning of the archive.
+    pub complete: bool,
+    /// Why the page failed, when it did. Any collected messages are still
+    /// valid and delivered alongside the error.
+    pub error: Option<String>,
+    /// `true` when the archive does not support XEP-0313; the UI hides the
+    /// load control for the rest of the session.
+    pub unsupported: bool,
 }
 
 /// Why a running session ended, telling the outer loop whether to retry.
@@ -187,6 +244,232 @@ async fn advertise_capabilities(client: &::xmpp::XmppClient)
     {
         error!("Failed to broadcast capabilities presence: {}", e);
     }
+}
+
+/// Parse an XEP-0082 timestamp (as carried by the archival `<delay/>`) into a
+/// UTC time, or `None` when absent or malformed.
+fn parse_xep82_stamp(stamp: &Option<String>) -> Option<chrono::DateTime<chrono::Utc>>
+{
+    return stamp.as_deref()
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| dt.with_timezone(&chrono::Utc));
+}
+
+/// Fetch one page from a XEP-0313 message archive and report it to the UI as a
+/// chronologically ordered [`HistoryPage`].
+///
+/// `to` selects the archive (`None` = the user's own archive on their bare
+/// JID), `with` filters it by another party's JID, and `before_id` anchors an
+/// older page (no anchor asks for the newest page). `map_from` surfaces each
+/// result's sender for the UI, returning `None` to drop an unattributable
+/// message, and `mk_event` wraps the page in the right event for the
+/// conversation kind.
+async fn fetch_history_page(
+    client: &mut ::xmpp::XmppClient,
+    bridge_tx: &tokio::sync::mpsc::Sender<XmppEvent>,
+    to: Option<&str>,
+    with: Option<&str>,
+    before_id: Option<String>,
+    map_from: impl Fn(&Option<String>) -> Option<String>,
+    mk_event: impl Fn(HistoryPage) -> XmppEvent,
+)
+{
+    let target = to.unwrap_or("own archive");
+
+    // Which archive features we may rely on. A failing service discovery is
+    // transient — not the same as "this archive has no MAM at all".
+    let support = match client.mam_supported(to, HISTORY_TIMEOUT).await
+    {
+        Ok(s) => s,
+        Err(e) =>
+        {
+            log::warn!("MAM support discovery failed for {}: {}", target, e);
+
+            let _ = bridge_tx.send(mk_event(HistoryPage
+            {
+                messages: Vec::new(),
+                oldest_id: None,
+                complete: false,
+                error: Some(e.to_string()),
+                unsupported: false,
+            })).await;
+
+            return;
+        }
+    };
+
+    if !support.basic
+    {
+        log::info!("Archive {} does not support XEP-0313", target);
+
+        let _ = bridge_tx.send(mk_event(HistoryPage
+        {
+            messages: Vec::new(),
+            oldest_id: None,
+            complete: true,
+            error: None,
+            unsupported: true,
+        })).await;
+
+        return;
+    }
+
+    let rsm_page = ::xmpp::MamPage
+    {
+        max: Some(HISTORY_PAGE_SIZE),
+        after: None,
+        // No anchor asks for the page at the end of the archive; otherwise the
+        // page ending just before the oldest message already shown.
+        before: Some(match before_id
+        {
+            Some(id) => ::xmpp::MamPageBefore::Id(id),
+            None => ::xmpp::MamPageBefore::LastPage,
+        }),
+    };
+
+    let params = ::xmpp::MamQueryParams
+    {
+        with: with.map(|w| w.to_string()),
+        page: Some(rsm_page),
+        // flip-page (an #extended feature) puts the transmission in reverse
+        // chronological order; both orders are normalised below.
+        flip_page: support.extended,
+        ..Default::default()
+    };
+
+    let mut query = match client.mam_query(to, params).await
+    {
+        Ok(q) => q,
+        Err(e) =>
+        {
+            log::warn!("MAM query to {} failed: {}", target, e);
+
+            let _ = bridge_tx.send(mk_event(HistoryPage
+            {
+                messages: Vec::new(),
+                oldest_id: None,
+                complete: false,
+                error: Some(e.to_string()),
+                unsupported: false,
+            })).await;
+
+            return;
+        }
+    };
+
+    let mut messages: Vec<HistoryMessage> = Vec::new();
+
+    // Results stream in on the query's own channel until the archive closes
+    // the page; buffered between the reader task and here, so draining never
+    // waits on the wire.
+    while let Some(archived) = query.next_message().await
+    {
+        // Subject changes, chat states, and other bodyless stanzas carry
+        // nothing to show in the history.
+        let Some(body) = archived.body.filter(|b| !b.trim().is_empty()) else
+        {
+            continue;
+        };
+
+        // Ordering comes from the archival <delay/> stamp. Without it the
+        // message has no place in the history, so skip it.
+        let Some(timestamp) = parse_xep82_stamp(&archived.delay.as_ref().and_then(|d| d.stamp.clone())) else
+        {
+            log::debug!("Skipping archived message {} without a timestamp", archived.id);
+            continue;
+        };
+
+        let Some(from) = map_from(&archived.from) else
+        {
+            continue;
+        };
+
+        messages.push(HistoryMessage
+        {
+            id: archived.id,
+            from,
+            body,
+            timestamp,
+        });
+    }
+
+    let fin = query.finish(HISTORY_TIMEOUT).await;
+    let (fin_first_id, complete, error) = match &fin
+    {
+        Ok(f) => (f.first_id.clone(), f.complete, None),
+        Err(e) =>
+        {
+            log::warn!("MAM query to {} did not finish cleanly: {}", target, e);
+            (None, false, Some(e.to_string()))
+        }
+    };
+
+    // flip-page streams newest-first, everything else oldest-first; normalise
+    // to chronology so the UI can prepend the page as one block.
+    if support.extended
+    {
+        messages.reverse();
+    }
+
+    // Prefer the page's own oldest message as the pagination anchor; a fin's
+    // first id backs it up for an empty page.
+    let oldest_id = messages.first().map(|m| m.id.clone()).or(fin_first_id);
+
+    let _ = bridge_tx.send(mk_event(HistoryPage
+    {
+        messages,
+        oldest_id,
+        complete,
+        error,
+        unsupported: false,
+    })).await;
+}
+
+/// Fetch a page of a MUC room's XEP-0313 archive (the archive hosted by the
+/// room itself) and report it to the UI.
+async fn fetch_room_history(
+    client: &mut ::xmpp::XmppClient,
+    bridge_tx: &tokio::sync::mpsc::Sender<XmppEvent>,
+    room: &str,
+    before_id: Option<String>,
+)
+{
+    // Surface the sending occupant's nick (the resource of the archived
+    // message's `from`), matching what live room messages show.
+    fetch_history_page(
+        client,
+        bridge_tx,
+        Some(room),
+        None,
+        before_id,
+        |from| Some(from.as_deref()
+            .map(|jid| jid.rsplit('/').next().unwrap_or(jid).to_string())
+            .unwrap_or_else(|| "room".to_string())),
+        |page| XmppEvent::RoomHistoryPage { room: room.to_string(), page },
+    ).await;
+}
+
+/// Fetch a page of archived one-to-one history with a peer from the user's own
+/// XEP-0313 archive and report it to the UI.
+async fn fetch_chat_history(
+    client: &mut ::xmpp::XmppClient,
+    bridge_tx: &tokio::sync::mpsc::Sender<XmppEvent>,
+    with: &str,
+    before_id: Option<String>,
+)
+{
+    // The peer's bare JID identifies the sender across both directions; the
+    // account's own archived outgoing messages carry the account as `from`.
+    fetch_history_page(
+        client,
+        bridge_tx,
+        None,
+        Some(with),
+        before_id,
+        |from| from.as_deref()
+            .map(|jid| jid.split('/').next().unwrap_or(jid).to_string()),
+        |page| XmppEvent::ChatHistoryPage { chat: with.to_string(), page },
+    ).await;
 }
 
 /// Run one established session until it ends. Multiplexes server events, UI
@@ -322,6 +605,14 @@ async fn run_session(
                         {
                             error!("Failed to send direct message: {}", e);
                         }
+                    }
+                    Some(XmppCommand::FetchRoomHistory { room, before_id }) =>
+                    {
+                        fetch_room_history(&mut client, bridge_tx, &room, before_id).await;
+                    }
+                    Some(XmppCommand::FetchChatHistory { with, before_id }) =>
+                    {
+                        fetch_chat_history(&mut client, bridge_tx, &with, before_id).await;
                     }
                     Some(XmppCommand::ForceReconnect) =>
                     {

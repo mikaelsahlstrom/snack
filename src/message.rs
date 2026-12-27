@@ -40,6 +40,10 @@ pub enum Message
     LeaveRoom,
     CloseChat,
     LeaveSelection,
+    // Fetch the next page of the active conversation's XEP-0313 archive: the
+    // newest page when nothing has been fetched yet, otherwise the page before
+    // the oldest message already shown.
+    LoadHistory,
     OpenUrl(String),
     ForgetAutoLogin,
     WindowFocused,

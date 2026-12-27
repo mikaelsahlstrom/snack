@@ -3,6 +3,7 @@ use iced::keyboard;
 use iced::widget::{ button, column, container, rich_text, row, scrollable, span, text, text_editor, Id };
 
 use crate::{ Message, Selection, Snack, MESSAGE_SCROLL_ID, MESSAGE_INPUT_ID };
+use crate::room::HistoryState;
 use crate::room::message::{ ChatStatus, Message as RoomMessage, EventKind };
 use crate::ui::{ join, style };
 
@@ -58,10 +59,12 @@ fn render_messages<'a>(
     read_marker: Option<usize>,
     history_markers: &[usize],
     my_nick: Option<&str>,
+    history: &'a HistoryState,
 ) -> Element<'a, Message>
 {
     let today = chrono::Local::now().date_naive();
 
+    let msg_count = msgs.len();
     // Estimate nick column width from the longest nick in chat messages.
     let max_nick_len = msgs.iter()
         .filter_map(|m| match m
@@ -75,6 +78,13 @@ fn render_messages<'a>(
     let nick_width = ((max_nick_len + 2) as f32) * 8.0;
 
     let mut messages: Vec<Element<'a, Message>> = Vec::with_capacity(msgs.len() + 1);
+
+    // The XEP-0313 history control sits above the oldest message, so paging in
+    // history scrolls the list the way the user is already reading it.
+    if let Some(control) = history_control(history, msg_count > 0)
+    {
+        messages.push(control);
+    }
 
     for (i, m) in msgs.iter().enumerate()
     {
@@ -225,6 +235,53 @@ fn render_messages<'a>(
     .into();
 }
 
+// The XEP-0313 archive control at the top of the message list: hidden when the
+// whole history has been fetched (or the archive said it does not support MAM),
+// a passive caption while a page is in flight, and a button otherwise.
+fn history_control<'a>(history: &'a HistoryState, has_messages: bool) -> Option<Element<'a, Message>>
+{
+    if history.complete || history.supported == Some(false)
+    {
+        return None;
+    }
+
+    // Link blue: the control is clickable, so dress it like the links in the
+    // chat body rather than like the grey meta text around it.
+    let accent = Color::from_rgb(0.53, 0.75, 0.82);
+
+    let inner: Element<'a, Message> = if history.loading
+    {
+        text("loading history…").size(12).color(accent).into()
+    }
+    else
+    {
+        let label = if history.failed
+        {
+            "loading history failed — retry"
+        }
+        else if has_messages
+        {
+            "load older messages"
+        }
+        else
+        {
+            "load history"
+        };
+
+        button(text(label).size(12).color(accent))
+            .on_press(Message::LoadHistory)
+            .padding(4)
+            .style(button::text)
+            .into()
+    };
+
+    return Some(container(inner)
+        .width(Fill)
+        .center_x(Fill)
+        .padding([4, 0])
+        .into());
+}
+
 fn input_row(state: &Snack) -> Element<'_, Message>
 {
     let input = text_editor(&state.message_input)
@@ -308,7 +365,7 @@ pub fn view(state: &Snack) -> Element<'_, Message>
                 .width(Fill)
                 .style(container::bordered_box);
 
-            let messages = render_messages(&room.messages, room.read_marker, &room.history_markers, my_nick);
+            let messages = render_messages(&room.messages, room.read_marker, &room.history_markers, my_nick, &room.history);
 
             return column![topic_label, messages, input_row(state)]
                 .spacing(8)
@@ -338,7 +395,7 @@ pub fn view(state: &Snack) -> Element<'_, Message>
                 .style(container::bordered_box);
 
             // Direct-message chats get no reconnect-history replay, so no divider.
-            let messages = render_messages(&chat.messages, chat.read_marker, &[], my_nick);
+            let messages = render_messages(&chat.messages, chat.read_marker, &[], my_nick, &chat.history);
 
             return column![header, messages, input_row(state)]
                 .spacing(8)
