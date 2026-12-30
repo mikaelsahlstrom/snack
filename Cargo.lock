@@ -3516,7 +3516,7 @@ dependencies = [
 
 [[package]]
 name = "snack"
-version = "0.1.9"
+version = "0.3.0"
 dependencies = [
  "apple-native-keyring-store",
  "chrono",
