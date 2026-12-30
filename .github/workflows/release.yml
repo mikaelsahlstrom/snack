@@ -25,6 +25,9 @@ jobs:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             artifact: snack-windows-x86_64.exe
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            artifact: snack-macos-aarch64
 
     runs-on: ${{ matrix.os }}
 
@@ -48,21 +51,34 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Build release binary
+        env:
+          # Match LSMinimumSystemVersion in scripts/pack-macos-app.sh
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
         run: cargo build --release --target ${{ matrix.target }}
 
       - name: Rename binary (Unix)
-        if: runner.os != 'Windows'
+        if: runner.os == 'Linux'
         run: cp target/${{ matrix.target }}/release/snack ${{ matrix.artifact }}
 
       - name: Rename binary (Windows)
         if: runner.os == 'Windows'
         run: cp target/${{ matrix.target }}/release/snack.exe ${{ matrix.artifact }}
 
+      - name: Package macOS app
+        if: runner.os == 'macOS'
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          bash scripts/pack-macos-app.sh
+          codesign --force --deep --sign - snack.app
+          ditto -c -k --sequesterRsrc --keepParent snack.app "${{ matrix.artifact }}.zip"
+
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}
-          path: ${{ matrix.artifact }}
+          # macOS packaged as snack.app zip, other platforms are raw binaries
+          path: ${{ matrix.artifact }}*
 
   release:
     needs: build
