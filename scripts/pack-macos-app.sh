@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Package the release binary + icon into snack.app (macOS Finder/Dock icon).
+# Set TARGET (e.g. aarch64-apple-darwin) to package a --target build from target/<triple>/release.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-BIN="target/release/snack"; ICON="icon/snack-transparent.icns"; APP="snack.app"
+BIN="target/${TARGET:+$TARGET/}release/snack"; ICON="icon/snack-transparent.icns"; APP="snack.app"
 [ -f "$BIN" ]  || { echo "Missing $BIN — run: cargo build --release"; exit 1; }
 [ -f "$ICON" ] || { echo "Missing $ICON — run: bash icon/build-transparent.sh"; exit 1; }
 VERSION=$(grep -m1 '^version' Cargo.toml | sed 's/.*"\(.*\)".*/\1/')
